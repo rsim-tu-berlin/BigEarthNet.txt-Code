@@ -6,8 +6,20 @@ from PIL import Image
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+import numpy as np
+from pathlib import Path
+import yaml
+import sys
+
+BENCH = Path(__file__).resolve().parents[1]  # Bench/ (config.yaml, ben_txt_datamodule.py)
+sys.path.insert(0, str(BENCH))
 from ben_txt_datamodule import BENTxTDataset
 
+# Load the lmdb path and BigEarthNet.txt.parquet path from the config
+with open(BENCH / "config.yaml", "r") as f:
+    config = yaml.safe_load(f)
+LMDB_PATH = Path(config['paths']['lmdb_path'])
+BEN_TXT_PATH = Path(config['paths']['metadata_path'])
 
 # -------------------------
 # Utility helpers
@@ -37,6 +49,14 @@ def extract_answer(response):
 
     return '-'
 
+def mask_to_bbox(mask):
+    """[x1, y1, x2, y2] around all True pixels, or None if the mask is empty."""
+    mask = np.asarray(mask).squeeze()
+    h, w = mask.shape
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return 'Empty mask'
+    return [int(xs.min())/w, int(ys.min())/h, (int(xs.max()) + 1)/w, (int(ys.max()) + 1)/h] # normalized to [0, 1] relative to the image size
 
 # -------------------------
 # Main inference
@@ -45,9 +65,8 @@ def extract_answer(response):
 def run_earthmind_inference(
     model_path,
     output_json_path,
-    lmdb_file="/data_read_only/BigEarthNet/BigEarthNet-V2/BENv2.lmdb",
-    metadata_file="/data/mathis/BENTxT/bigearthnet_txt_full.parquet",
-    segmentation_root_dir="../../../bentxt/sample_seg_maps",
+    lmdb_file=LMDB_PATH,
+    metadata_file=BEN_TXT_PATH,
     device="cuda:0",
 ):
     print("Loading EarthMind model...")
@@ -64,24 +83,12 @@ def run_earthmind_inference(
         trust_remote_code=True,
     )
 
-    # -------------------------
-    # Metric accumulators
-    # -------------------------
-
-    # Binary
-    bin_tp = bin_fp = bin_fn = bin_tn = 0
-    correct = total = 0
-
-    # MCQ
-    mcq_correct = mcq_total = 0
-
     results = []
 
     print("Loading dataset...")
     ds = BENTxTDataset(
         lmdb_file=lmdb_file,
         metadata_file=metadata_file,
-        segmentation_root_dir=segmentation_root_dir,
         bands=["B04", "B03", "B02"],
         types=["mcq", "binary"],
         splits=["bench"],
@@ -119,6 +126,10 @@ def run_earthmind_inference(
             formatted_question += ' Answer with a single word: "yes" or "no".'
         elif sample['type'] == 'mcq':
             formatted_question += ' Answer with exactly one of a, b, c, d.'
+        elif sample['type'] == 'bounding box':
+            formatted_question += ' Output a segmentation mask instead.'
+            formatted_question = formatted_question.replace("<ref>", "").replace("</ref>", "")
+            formatted_question = formatted_question.replace("<point>", "").replace("</point>", "")
 
         formatted_question = area_prefix + formatted_question
         text_prompt = f"<image>{formatted_question}"
@@ -132,69 +143,29 @@ def run_earthmind_inference(
             tokenizer=tokenizer,
         )
         output_text = result.get('prediction', '').strip()
-
-        is_correct = False
-        predicted_answer = "-"
-
-        # -------------------------
-        # MCQ evaluation
-        # -------------------------
-        if sample['type'] == 'mcq':
-            mcq_total += 1
-            gt = sample['reference_output']
+        
+        if sample['type'] == 'bounding box':
+            if len(result.get("prediction_masks", [])) == 0:
+                pred = 'Empty mask'
+            else:
+                pred = mask_to_bbox(result.get("prediction_masks")[0])
+        elif sample['type'] == 'mcq':
             pred = extract_answer(output_text)
-            predicted_answer = pred
-
-            if pred == gt:
-                mcq_correct += 1
-                is_correct = True
-
-        # -------------------------
-        # Binary evaluation
-        # -------------------------
         elif sample['type'] == 'binary':
-            total += 1
-            gt = sample['reference_output'].lower()
-
             if output_text.lower().startswith('yes'):
                 pred = 'yes'
             elif output_text.lower().startswith('no'):
                 pred = 'no'
             else:
                 pred = '-'
-
-            predicted_answer = pred
-
-            if pred == gt:
-                correct += 1
-                is_correct = True
-
-            if gt == 'yes' and pred == 'yes':
-                bin_tp += 1
-            elif gt == 'no' and pred == 'yes':
-                bin_fp += 1
-            elif gt == 'yes' and pred == 'no':
-                bin_fn += 1
-            elif gt == 'no' and pred == 'no':
-                bin_tn += 1
-
         else:
             predicted_answer = output_text
-
-        accuracy = safe_div(correct, total)
-        mcq_accuracy = safe_div(mcq_correct, mcq_total)
-
-        pbar.set_postfix({
-            "Bin Acc": f"{accuracy:.2%}",
-            "MCQ Acc": f"{mcq_accuracy:.2%}",
-        })
 
         results.append({
             "ID": int(sample['ID']),
             "patch_id": sample['patch_id'],
             "type": str(sample['type']),
             "category": str(sample['category']),
-            "difficulty": str(sample['difficulty']),
             "country": str(sample['country']),
             "season": str(sample['season']),
             "climate_zone": str(sample['climate_zone']),
@@ -202,44 +173,16 @@ def run_earthmind_inference(
             "longitude": float(sample['longitude']),
             "question": formatted_question,
             "response": output_text,
-            "predicted_answer": predicted_answer,
-            "gt_answer": sample['reference_output'],
-            "counted_as_correct": is_correct,
+            "predicted_answer": pred,
+            "gt_answer": sample['reference_output']
         })
 
         torch.cuda.empty_cache()
-
-    # -------------------------
-    # Final metrics
-    # -------------------------
-
-    bin_precision = safe_div(bin_tp, bin_tp + bin_fp)
-    bin_recall = safe_div(bin_tp, bin_tp + bin_fn)
-    bin_f1 = safe_div(2 * bin_precision * bin_recall, bin_precision + bin_recall)
 
     model_name = os.path.basename(model_path.rstrip("/"))
 
     output_data = {
         "model": model_name,
-        "binary": {
-            "total": total,
-            "correct": correct,
-            "accuracy": safe_div(correct, total),
-            "precision": bin_precision,
-            "recall": bin_recall,
-            "f1": bin_f1,
-            "confusion_matrix": {
-                "tp": bin_tp,
-                "fp": bin_fp,
-                "fn": bin_fn,
-                "tn": bin_tn,
-            },
-        },
-        "mcq": {
-            "total": mcq_total,
-            "correct": mcq_correct,
-            "accuracy": safe_div(mcq_correct, mcq_total),
-        },
         "results": results,
     }
 
@@ -247,10 +190,6 @@ def run_earthmind_inference(
         json.dump(output_data, f, indent=2, ensure_ascii=False)
 
     print("\nInference completed")
-    print("Binary Results:\n")
-    print(json.dumps(output_data["binary"], indent=2))
-    print("\nMCQ Results:\n")
-    print(json.dumps(output_data["mcq"], indent=2))
 
     return output_data
 
@@ -269,8 +208,6 @@ if __name__ == "__main__":
                         default="/scratch/htc/lhackel/data/BigEarthNet-V2/BENv2.lmdb")
     parser.add_argument("--metadata-file", type=str,
                         default="/scratch/htc/madler/bigearthnet_txt_full.parquet")
-    parser.add_argument("--segmentation-root-dir", type=str,
-                        default="../../../bentxt/sample_seg_maps")
     parser.add_argument("--device", type=str, default="cuda:0")
 
     args = parser.parse_args()
@@ -280,6 +217,5 @@ if __name__ == "__main__":
         output_json_path=args.output_json,
         lmdb_file=args.lmdb_file,
         metadata_file=args.metadata_file,
-        segmentation_root_dir=args.segmentation_root_dir,
         device=args.device,
     )
